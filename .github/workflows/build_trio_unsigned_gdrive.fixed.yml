@@ -1,0 +1,247 @@
+# Builds an UNSIGNED Trio IPA and uploads it to Google Drive.
+# Signing is deliberately skipped: re-sign locally with whatever method you use.
+#
+# Build logic is based on nightscout/Trio .github/workflows/build_trio.yml and
+# fastlane/Fastfile (Xcode/scheme/archive/patches), with all Fastlane signing,
+# Match certificates and TestFlight upload removed.
+#
+# Upload logic follows Desktop/ios-unsigned-ipa-gdrive.yml (the AAPS aaps-ci.yml
+# scheme): one base64 secret, Drive API folder discovery/creation and multipart
+# upload. No third-party action, no rclone, no folder-ID secret.
+#
+# Secrets required in your fork:
+#   GDRIVE_OAUTH2 - base64 of "CLIENT_ID|REFRESH_TOKEN", the same secret that
+#                   aaps-ci.yml already uses to upload APKs to Google Drive.
+#
+# Optional repository variables:
+#   TEAMID             - 10-char placeholder used only to build a valid bundle id
+#                        (org.nightscout.<TEAMID>.trio); DEFAULT AAAAAAAAAA.
+#                        This does NOT sign anything; your local signer rewrites it.
+#   GDRIVE_ROOT_FOLDER - top-level Drive folder, DEFAULT Trio. Set to AAPS to
+#                        store under the same root as your AAPS builds.
+#   DEV_BRANCH_WARNING_DISABLED - 'true' to silence the dev-branch warning.
+#
+# Placement: .github/workflows/build_trio_unsigned_gdrive.yml in your Trio fork.
+
+name: Build Trio (unsigned) and Upload to Google Drive
+run-name: Build Trio unsigned (${{ github.ref_name }})
+
+on:
+  workflow_dispatch:
+  # Optional: build on a tag push (same style as the AAPS reference workflow)
+  # push:
+  #   tags:
+  #     - 'trio-unsigned-*'
+  # Optional: scheduled build (UTC)
+  # schedule:
+  #   - cron: "43 6 * * 0"
+
+# Read-only: this job publishes to Google Drive and needs nothing back from GitHub.
+permissions:
+  contents: read
+
+concurrency:
+  # Two uploads racing would overwrite each other's IPA in the Drive folder.
+  group: trio-unsigned-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 300
+
+    steps:
+      - name: Select Xcode version
+        run: sudo xcode-select --switch /Applications/Xcode_26.5.app/Contents/Developer
+
+      - name: Checkout repo (with submodules)
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Sync runner clock
+        run: sudo sntp -sS time.windows.com
+
+      # Trio's Config.xcconfig builds the bundle id from $(DEVELOPMENT_TEAM).
+      # Without a placeholder the bundle id becomes "org.nightscout..trio",
+      # which can break the build. This value is NOT used for signing.
+      - name: Configure unsigned build identifiers
+        env:
+          TEAMID: ${{ vars.TEAMID }}
+        run: |
+          TEAM="${TEAMID:-AAAAAAAAAA}"
+          echo "Using bundle-id placeholder: $TEAM (no signing)"
+          cat > ConfigOverride.xcconfig <<EOF
+          DEVELOPER_TEAM = $TEAM
+          DEVELOPMENT_TEAM = $TEAM
+          BUNDLE_IDENTIFIER = org.nightscout.$TEAM.trio
+          EOF
+          cat ConfigOverride.xcconfig >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply local patches
+        run: |
+          if ls ./patches/* >/dev/null 2>&1; then
+            git apply ./patches/* --allow-empty -v --whitespace=fix
+          else
+            echo "No patches to apply."
+          fi
+
+      - name: Disable dev-branch warning
+        if: vars.DEV_BRANCH_WARNING_DISABLED == 'true'
+        run: |
+          echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEV_BRANCH_WARNING_DISABLED' >> ConfigOverride.xcconfig
+
+      - name: Generate version numbers
+        run: |
+          VERSION=$(grep -E '^[[:space:]]*APP_VERSION[[:space:]]*=' Config.xcconfig | head -1 | cut -d'=' -f2 | xargs)
+          test -n "$VERSION" || { echo "::error::APP_VERSION not found in Config.xcconfig"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Build version: $VERSION"
+
+      # No DEVELOPMENT_TEAM for signing, no App Store Connect API key,
+      # no provisioning profile, no Fastlane Match: intentionally unsigned.
+      - name: Archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -workspace Trio.xcworkspace \
+            -scheme Trio \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Trio.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            archive 2>&1 | tee archive.log
+
+      - name: Pack the unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Trio.xcarchive/Products/Applications/Trio.app"
+          test -d "$APP" || { echo "::error::$APP not found"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/Trio-unsigned.ipa" Payload)
+          ls -lh "$RUNNER_TEMP/Trio-unsigned.ipa"
+
+      # Same OAuth2 scheme as aaps-ci.yml: one base64 secret holding
+      # CLIENT_ID|REFRESH_TOKEN, exchanged for a short-lived access token.
+      - name: Decode GDrive OAuth2 secret
+        env:
+          S_GDRIVE_OAUTH2: ${{ secrets.GDRIVE_OAUTH2 }}
+        run: |
+          test -n "$S_GDRIVE_OAUTH2" || { echo "::error::GDRIVE_OAUTH2 secret is missing"; exit 1; }
+          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
+          emit_masked() {
+            echo "::add-mask::$2"
+            printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"
+          }
+          DECODED=$(printf '%s' "$S_GDRIVE_OAUTH2" | base64 -d)
+          emit_masked GDRIVE_CLIENT_ID     "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
+          emit_masked GDRIVE_REFRESH_TOKEN "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
+          echo "GDRIVE_CLIENT_ID and GDRIVE_REFRESH_TOKEN extracted from GDRIVE_OAUTH2."
+
+      - name: Retrieving Google Drive access token
+        run: |
+          TOKEN_RESPONSE=$(curl -s -X POST https://oauth2.googleapis.com/token \
+            -d client_id="$GDRIVE_CLIENT_ID" \
+            -d refresh_token="$GDRIVE_REFRESH_TOKEN" \
+            -d grant_type=refresh_token)
+          ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | jq -r .access_token)
+          echo "::add-mask::$ACCESS_TOKEN"
+          if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
+            echo "::error::Failed to get access token."
+            echo "$TOKEN_RESPONSE"
+            exit 1
+          fi
+          echo "ACCESS_TOKEN=$ACCESS_TOKEN" >> $GITHUB_ENV
+          echo "Access token obtained."
+
+      - name: Upload IPA to Google Drive
+        env:
+          GDRIVE_ROOT_FOLDER: ${{ vars.GDRIVE_ROOT_FOLDER }}
+        run: |
+          set -e
+          echo "Uploading unsigned Trio IPA to Google Drive..."
+
+          ROOT="${GDRIVE_ROOT_FOLDER:-Trio}"
+          echo "GDRIVE_ROOT_FOLDER=$ROOT" >> "$GITHUB_ENV"
+
+          # Same folder layout as aaps-ci.yml: <root>/<version>/. The folders are
+          # found or created through the Drive API; no folder ID secret needed.
+          ROOT_FOLDER_ID=$(curl -s -X GET \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=name='${ROOT}'+and+mimeType='application/vnd.google-apps.folder'+and+trashed=false" \
+            | jq -r '.files[0].id')
+          if [ "$ROOT_FOLDER_ID" = "null" ] || [ -z "$ROOT_FOLDER_ID" ]; then
+            ROOT_FOLDER_ID=$(curl -s -X POST \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"name\": \"${ROOT}\", \"mimeType\": \"application/vnd.google-apps.folder\"}" \
+              "https://www.googleapis.com/drive/v3/files" | jq -r '.id')
+            echo "Created root folder: $ROOT / $ROOT_FOLDER_ID"
+          else
+            echo "Found root folder: $ROOT / $ROOT_FOLDER_ID"
+          fi
+
+          VERSION_FOLDER_ID=$(curl -s -X GET \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=name='${VERSION}'+and+mimeType='application/vnd.google-apps.folder'+and+'${ROOT_FOLDER_ID}'+in+parents+and+trashed=false" \
+            | jq -r '.files[0].id')
+          if [ "$VERSION_FOLDER_ID" = "null" ] || [ -z "$VERSION_FOLDER_ID" ]; then
+            VERSION_FOLDER_ID=$(curl -s -X POST \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"name\": \"${VERSION}\", \"mimeType\": \"application/vnd.google-apps.folder\", \"parents\": [\"$ROOT_FOLDER_ID\"]}" \
+              "https://www.googleapis.com/drive/v3/files" | jq -r '.id')
+            echo "Created version folder: $VERSION / $VERSION_FOLDER_ID"
+          else
+            echo "Found version folder: $VERSION / $VERSION_FOLDER_ID"
+          fi
+
+          FILE="$RUNNER_TEMP/Trio-unsigned.ipa"
+          NAME="Trio-${VERSION}-unsigned.ipa"
+          test -f "$FILE" || { echo "::error::File not found: $FILE"; exit 1; }
+
+          QUERY="name='${NAME}' and '${VERSION_FOLDER_ID}' in parents and trashed=false"
+          ENCODED_QUERY=$(printf '%s' "$QUERY" | jq -sRr @uri)
+          FILE_ID=$(curl -s \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            "https://www.googleapis.com/drive/v3/files?q=${ENCODED_QUERY}&fields=files(id)" \
+            | jq -r '.files[0].id')
+          if [[ -n "$FILE_ID" && "$FILE_ID" != "null" ]]; then
+            echo "Deleting existing file with ID: $FILE_ID"
+            curl -s -X DELETE \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              "https://www.googleapis.com/drive/v3/files/${FILE_ID}"
+          fi
+
+          RESPONSE=$(curl -s -w "%{http_code}" -o /tmp/gdrive_response.json \
+            -X POST \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -F "metadata={\"name\":\"$NAME\", \"parents\":[\"$VERSION_FOLDER_ID\"]};type=application/json;charset=UTF-8" \
+            -F "file=@$FILE;type=application/octet-stream" \
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+          HTTP_CODE="${RESPONSE: -3}"
+          if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
+            echo "::error::Upload failed with HTTP status: $HTTP_CODE"
+            cat /tmp/gdrive_response.json
+            exit 1
+          fi
+          echo "Uploaded: $NAME (version $VERSION)"
+
+          {
+            echo "### Trio unsigned build"
+            echo "- Branch: ${{ github.ref_name }}"
+            echo "- Version: $VERSION"
+            echo "- Signing: disabled (local signing by user)"
+            echo "- Google Drive: ${ROOT}/${VERSION}/${NAME}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trio-unsigned-logs
+          path: archive.log
+          retention-days: 7
